@@ -1,0 +1,274 @@
+package com.k8smock.store;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.k8smock.config.CryptoUtil;
+import com.k8smock.model.Template;
+import com.zaxxer.hikari.HikariDataSource;
+
+import java.sql.*;
+import java.util.*;
+import java.util.logging.Logger;
+
+/**
+ * MySQL模板存储 — 独立 k8s_resource_templates 表，集群无关
+ */
+public class MysqlTemplateStore implements TemplateStore {
+    private static final Logger LOG = Logger.getLogger(MysqlTemplateStore.class.getName());
+    private final ObjectMapper json = new ObjectMapper().registerModule(new JavaTimeModule());
+    private HikariDataSource dataSource;
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public void init(com.k8smock.store.ResourceStore store) {
+        init(new HashMap<>(), store);
+    }
+
+    public void init(Map<String, Object> config, com.k8smock.store.ResourceStore store) {
+        String host = getStr(config, "host", "localhost");
+        int port = getInt(config, "port", 3306);
+        String database = getStr(config, "database", "k8s_mock");
+        String username = getStr(config, "username", "root");
+        String password = CryptoUtil.decryptIfNeeded(getStr(config, "password", ""));
+        int poolSize = getInt(config, "poolSize", 5);
+
+        String jdbcUrl = String.format("jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&characterEncoding=UTF-8",
+                host, port, database);
+        com.zaxxer.hikari.HikariConfig hcfg = new com.zaxxer.hikari.HikariConfig();
+        hcfg.setJdbcUrl(jdbcUrl); hcfg.setUsername(username); hcfg.setPassword(password);
+        hcfg.setMaximumPoolSize(poolSize); hcfg.setDriverClassName("com.mysql.cj.jdbc.Driver");
+
+        try {
+            this.dataSource = new HikariDataSource(hcfg);
+            ensureSchema();
+            if (listAll().isEmpty()) seedBuiltinTemplates();
+        } catch (Exception e) {
+            throw new RuntimeException("MysqlTemplateStore init failed: " + e.getMessage(), e);
+        }
+    }
+
+    private void ensureSchema() throws SQLException {
+        try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE IF NOT EXISTS k8s_resource_templates (" +
+                    "id BIGINT AUTO_INCREMENT PRIMARY KEY COMMENT '主键'," +
+                    "name VARCHAR(128) NOT NULL COMMENT '模板名称'," +
+                    "resource_kind VARCHAR(64) NOT NULL COMMENT '目标资源类型'," +
+                    "resource_api_version VARCHAR(64) NOT NULL DEFAULT 'v1' COMMENT 'API版本'," +
+                    "description VARCHAR(256) COMMENT '模板描述'," +
+                    "content JSON NOT NULL COMMENT 'JSON Schema内容'," +
+                    "category VARCHAR(32) NOT NULL DEFAULT 'custom' COMMENT '分类'," +
+                    "namespaced TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否命名空间级'," +
+                    "builtin TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否内置模板'," +
+                    "created_at DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) COMMENT '创建时间'," +
+                    "UNIQUE KEY uk_name (name)," +
+                    "INDEX idx_resource_kind (resource_kind)," +
+                    "INDEX idx_category (category)" +
+                    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='K8s资源Schema模板表'");
+        }
+    }
+
+    @Override
+    public List<Template> listAll() {
+        List<Template> list = new ArrayList<>();
+        try (Connection c = dataSource.getConnection(); Statement s = c.createStatement();
+             ResultSet rs = s.executeQuery("SELECT * FROM k8s_resource_templates ORDER BY category, name")) {
+            while (rs.next()) list.add(rowToTemplate(rs));
+        } catch (SQLException e) { LOG.warning("listAll: " + e.getMessage()); }
+        return list;
+    }
+
+    @Override
+    public List<Template> listByResourceKind(String kind) {
+        List<Template> list = new ArrayList<>();
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement("SELECT * FROM k8s_resource_templates WHERE resource_kind=? ORDER BY name")) {
+            ps.setString(1, kind);
+            ResultSet rs = ps.executeQuery();
+            while (rs.next()) list.add(rowToTemplate(rs));
+        } catch (SQLException e) { LOG.warning("listByKind: " + e.getMessage()); }
+        return list;
+    }
+
+    @Override
+    public Template getByName(String name) {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement("SELECT * FROM k8s_resource_templates WHERE name=?")) {
+            ps.setString(1, name);
+            ResultSet rs = ps.executeQuery();
+            if (rs.next()) return rowToTemplate(rs);
+        } catch (SQLException e) { LOG.warning("getByName: " + e.getMessage()); }
+        return null;
+    }
+
+    @Override
+    public Template create(Template template) {
+        template.setBuiltin(false);
+        try (Connection c = dataSource.getConnection()) {
+            PreparedStatement ps = c.prepareStatement(
+                    "INSERT INTO k8s_resource_templates (name,resource_kind,resource_api_version,description,content,category,namespaced,builtin) VALUES (?,?,?,?,?,?,?,0)");
+            ps.setString(1, template.getName()); ps.setString(2, template.getResourceKind());
+            ps.setString(3, template.getResourceApiVersion()); ps.setString(4, template.getDescription());
+            ps.setString(5, template.getContent()); ps.setString(6, template.getCategory());
+            ps.setBoolean(7, template.isNamespaced());
+            ps.executeUpdate();
+            return getByName(template.getName());
+        } catch (SQLException e) {
+            if (e.getMessage().contains("Duplicate")) throw new RuntimeException("Template exists: " + template.getName());
+            throw new RuntimeException("Create template failed: " + e.getMessage());
+        }
+    }
+
+    @Override
+    public Template update(String name, Template template) {
+        Template existing = getByName(name);
+        if (existing == null) throw new RuntimeException("Template not found: " + name);
+        if (existing.isBuiltin())
+            throw new RuntimeException("Cannot modify builtin template: " + name);
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "UPDATE k8s_resource_templates SET content=?,description=?,category=? WHERE name=?")) {
+            ps.setString(1, template.getContent()); ps.setString(2, template.getDescription());
+            ps.setString(3, template.getCategory()); ps.setString(4, name);
+            ps.executeUpdate();
+            return getByName(name);
+        } catch (SQLException e) { throw new RuntimeException("Update failed: " + e.getMessage()); }
+    }
+
+    @Override
+    public void delete(String name) {
+        Template t = getByName(name);
+        if (t == null) throw new RuntimeException("Template not found: " + name);
+        if (t.isBuiltin()) throw new RuntimeException("Cannot delete builtin template: " + name);
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement("DELETE FROM k8s_resource_templates WHERE name=? AND builtin=0")) {
+            ps.setString(1, name);
+            if (ps.executeUpdate() == 0) throw new RuntimeException("Cannot delete builtin template");
+        } catch (SQLException e) { throw new RuntimeException("Delete failed: " + e.getMessage()); }
+    }
+
+    private void seedBuiltinTemplates() {
+        LOG.info("[mysql-template] Seeding builtin templates...");
+        for (Template t : createAllBuiltinTemplates()) {
+            try (Connection c = dataSource.getConnection();
+                 PreparedStatement ps = c.prepareStatement(
+                         "INSERT INTO k8s_resource_templates (name,resource_kind,resource_api_version,description,content,category,namespaced,builtin) VALUES (?,?,?,?,?,?,?,1)")) {
+                ps.setString(1, t.getName()); ps.setString(2, t.getResourceKind());
+                ps.setString(3, t.getResourceApiVersion()); ps.setString(4, t.getDescription());
+                ps.setString(5, t.getContent()); ps.setString(6, t.getCategory()); ps.setBoolean(7, t.isNamespaced());
+                ps.executeUpdate();
+            } catch (SQLException e) { LOG.fine("Seed " + t.getName() + ": " + e.getMessage()); }
+        }
+        LOG.info("[mysql-template] Seeded " + listAll().size() + " templates");
+    }
+
+    private Template rowToTemplate(ResultSet rs) throws SQLException {
+        Template t = new Template();
+        t.setId(rs.getLong("id")); t.setName(rs.getString("name"));
+        t.setResourceKind(rs.getString("resource_kind")); t.setResourceApiVersion(rs.getString("resource_api_version"));
+        t.setDescription(rs.getString("description")); t.setContent(rs.getString("content"));
+        t.setCategory(rs.getString("category")); t.setNamespaced(rs.getBoolean("namespaced"));
+        t.setBuiltin(rs.getBoolean("builtin"));
+        Timestamp ts = rs.getTimestamp("created_at");
+        if (ts != null) t.setCreatedAt(ts.toString());
+        return t;
+    }
+
+    private String getStr(Map<String, Object> config, String key, String def) {
+        Object v = config.get(key); return v != null ? v.toString() : def;
+    }
+    private int getInt(Map<String, Object> config, String key, int def) {
+        Object v = config.get(key);
+        if (v instanceof Number) return ((Number) v).intValue();
+        if (v != null) try { return Integer.parseInt(v.toString()); } catch (Exception ignored) {} return def;
+    }
+
+    // ===== All Builtin Templates with Complete Schema =====
+
+    private List<Template> createAllBuiltinTemplates() {
+        List<Template> list = new ArrayList<>();
+
+        // === workload ===
+        list.add(t("default-pod", "pods", "v1", "workload", "Pod", true,
+                j("{'metadata':{'name':'','namespace':'default','labels':{'app':'myapp'}},'spec':{'containers':[{'name':'app','image':'nginx:latest','ports':[{'containerPort':80,'protocol':'TCP'}],'resources':{'limits':{'cpu':'500m','memory':'256Mi'},'requests':{'cpu':'100m','memory':'128Mi'}},'env':[{'name':'ENV','value':'prod'}],'volumeMounts':[{'name':'data','mountPath':'/data'}]}],'volumes':[{'name':'data','emptyDir':{}}],'restartPolicy':'Always','serviceAccountName':'','nodeSelector':{},'tolerations':[]}}"));
+        list.add(t("default-deployment", "deployments", "apps/v1", "workload", "Deployment", true,
+                j("{'metadata':{'name':'','namespace':'default','labels':{'app':'myapp'}},'spec':{'replicas':3,'selector':{'matchLabels':{'app':'myapp'}},'strategy':{'type':'RollingUpdate','rollingUpdate':{'maxSurge':1,'maxUnavailable':0}},'template':{'metadata':{'labels':{'app':'myapp'}},'spec':{'containers':[{'name':'app','image':'nginx:latest','ports':[{'containerPort':80}]}]}}}}"));
+        list.add(t("default-replicaset", "replicasets", "apps/v1", "workload", "ReplicaSet", true,
+                j("{'metadata':{'name':'','namespace':'default'},'spec':{'replicas':3,'selector':{'matchLabels':{'app':'myapp'}},'template':{'metadata':{'labels':{'app':'myapp'}},'spec':{'containers':[{'name':'app','image':'nginx:latest','ports':[{'containerPort':80}]}]}}}}"));
+        list.add(t("default-statefulset", "statefulsets", "apps/v1", "workload", "StatefulSet", true,
+                j("{'metadata':{'name':'','namespace':'default'},'spec':{'replicas':3,'serviceName':'','selector':{'matchLabels':{'app':'myapp'}},'template':{'metadata':{'labels':{'app':'myapp'}},'spec':{'containers':[{'name':'app','image':'nginx:latest','ports':[{'containerPort':80}]}]},'volumeClaimTemplates':[{'metadata':{'name':'data'},'spec':{'accessModes':['ReadWriteOnce'],'resources':{'requests':{'storage':'1Gi'}}}}]}}"));
+        list.add(t("default-daemonset", "daemonsets", "apps/v1", "workload", "DaemonSet", true,
+                j("{'metadata':{'name':'','namespace':'default'},'spec':{'selector':{'matchLabels':{'app':'agent'}},'template':{'metadata':{'labels':{'app':'agent'}},'spec':{'containers':[{'name':'agent','image':'fluentd:latest','ports':[{'containerPort':24224}]}]}}}"));
+
+        // === network ===
+        list.add(t("default-service", "services", "v1", "network", "Service", true,
+                j("{'metadata':{'name':'','namespace':'default'},'spec':{'type':'ClusterIP','selector':{'app':'myapp'},'ports':[{'name':'http','port':80,'targetPort':80,'protocol':'TCP'}],'sessionAffinity':'None'}}"));
+        list.add(t("default-ingress", "ingresses", "networking.k8s.io/v1", "network", "Ingress", true,
+                j("{'metadata':{'name':'','namespace':'default','annotations':{'nginx.ingress.kubernetes.io/rewrite-target':'/'}},'spec':{'ingressClassName':'nginx','rules':[{'host':'example.com','http':{'paths':[{'path':'/','pathType':'Prefix','backend':{'service':{'name':'','port':{'number':80}}}}]}}],'tls':[{'hosts':['example.com'],'secretName':'tls-secret'}]}}"));
+        list.add(t("default-networkpolicy", "networkpolicies", "networking.k8s.io/v1", "network", "NetworkPolicy", true,
+                j("{'metadata':{'name':'','namespace':'default'},'spec':{'podSelector':{'matchLabels':{'app':'myapp'}},'policyTypes':['Ingress','Egress'],'ingress':[{'from':[{'podSelector':{'matchLabels':{'role':'frontend'}}}],'ports':[{'protocol':'TCP','port':80}]}],'egress':[{'to':[{'podSelector':{'matchLabels':{'app':'database'}}}],'ports':[{'protocol':'TCP','port':5432}]}]}}"));
+
+        // === config ===
+        list.add(t("default-configmap", "configmaps", "v1", "config", "ConfigMap", true,
+                j("{'metadata':{'name':'','namespace':'default'},'data':{'app.properties':'key=value\\n','config.json':'{\"key\":\"value\"}'},'binaryData':{}}"));
+        list.add(t("default-secret", "secrets", "v1", "config", "Secret", true,
+                j("{'metadata':{'name':'','namespace':'default'},'type':'Opaque','data':{'username':'','password':''},'stringData':{}}"));
+
+        // === batch ===
+        list.add(t("default-job", "jobs", "batch/v1", "batch", "Job", true,
+                j("{'metadata':{'name':'','namespace':'default'},'spec':{'completions':1,'parallelism':1,'backoffLimit':4,'ttlSecondsAfterFinished':300,'template':{'spec':{'containers':[{'name':'job','image':'busybox','command':['echo','hello']}],'restartPolicy':'Never'}}}}"));
+        list.add(t("default-cronjob", "cronjobs", "batch/v1", "batch", "CronJob", true,
+                j("{'metadata':{'name':'','namespace':'default'},'spec':{'schedule':'*/5 * * * *','concurrencyPolicy':'Allow','successfulJobsHistoryLimit':3,'failedJobsHistoryLimit':1,'jobTemplate':{'spec':{'template':{'spec':{'containers':[{'name':'cron','image':'busybox','command':['date']}],'restartPolicy':'Never'}}}}}}"));
+
+        // === storage ===
+        list.add(t("default-pv", "persistentvolumes", "v1", "storage", "PersistentVolume", false,
+                j("{'metadata':{'name':''},'spec':{'capacity':{'storage':'10Gi'},'accessModes':['ReadWriteOnce'],'persistentVolumeReclaimPolicy':'Retain','storageClassName':'standard','hostPath':{'path':'/data'},'nodeAffinity':{'required':{'nodeSelectorTerms':[{'matchExpressions':[{'key':'kubernetes.io/hostname','operator':'In','values':['']}]}]}}}}"));
+        list.add(t("default-pvc", "persistentvolumeclaims", "v1", "storage", "PersistentVolumeClaim", true,
+                j("{'metadata':{'name':'','namespace':'default'},'spec':{'accessModes':['ReadWriteOnce'],'resources':{'requests':{'storage':'1Gi'}},'storageClassName':'standard','volumeMode':'Filesystem'}}"));
+        list.add(t("default-storageclass", "storageclasses", "storage.k8s.io/v1", "storage", "StorageClass", false,
+                j("{'metadata':{'name':'','annotations':{'storageclass.kubernetes.io/is-default-class':'false'}},'provisioner':'kubernetes.io/no-provisioner','reclaimPolicy':'Delete','volumeBindingMode':'WaitForFirstConsumer','parameters':{'type':'pd-ssd'}}"));
+
+        // === rbac ===
+        list.add(t("default-role", "roles", "rbac.authorization.k8s.io/v1", "rbac", "Role", true,
+                j("{'metadata':{'name':'','namespace':'default'},'rules':[{'apiGroups':[''],'resources':['pods','services','configmaps'],'verbs':['get','list','watch','create','update','delete']}]}"));
+        list.add(t("default-rolebinding", "rolebindings", "rbac.authorization.k8s.io/v1", "rbac", "RoleBinding", true,
+                j("{'metadata':{'name':'','namespace':'default'},'subjects':[{'kind':'ServiceAccount','name':'default','namespace':'default'}],'roleRef':{'apiGroup':'rbac.authorization.k8s.io','kind':'Role','name':''}}"));
+        list.add(t("default-clusterrole", "clusterroles", "rbac.authorization.k8s.io/v1", "rbac", "ClusterRole", false,
+                j("{'metadata':{'name':''},'rules':[{'apiGroups':['*'],'resources':['*'],'verbs':['get','list','watch']}]}"));
+        list.add(t("default-clusterrolebinding", "clusterrolebindings", "rbac.authorization.k8s.io/v1", "rbac", "ClusterRoleBinding", false,
+                j("{'metadata':{'name':''},'subjects':[{'kind':'ServiceAccount','name':'default','namespace':'default'}],'roleRef':{'apiGroup':'rbac.authorization.k8s.io','kind':'ClusterRole','name':''}}"));
+
+        // === autoscaling ===
+        list.add(t("default-hpa", "horizontalpodautoscalers", "autoscaling/v1", "workload", "HorizontalPodAutoscaler", true,
+                j("{'metadata':{'name':'','namespace':'default'},'spec':{'scaleTargetRef':{'apiVersion':'apps/v1','kind':'Deployment','name':''},'minReplicas':1,'maxReplicas':10,'targetCPUUtilizationPercentage':80}}"));
+
+        // === core/cluster ===
+        list.add(t("default-namespace", "namespaces", "v1", "config", "Namespace", false,
+                j("{'metadata':{'name':'','labels':{'environment':'dev'}}}"));
+
+        // === core/namespaced ===
+        list.add(t("default-serviceaccount", "serviceaccounts", "v1", "config", "ServiceAccount", true,
+                j("{'metadata':{'name':'','namespace':'default'},'automountServiceAccountToken':true}"));
+        list.add(t("default-event", "events", "v1", "config", "Event", true,
+                j("{'metadata':{'name':'','namespace':'default'},'type':'Normal','reason':'Created','message':'Resource created','involvedObject':{'kind':'Pod','name':'','namespace':'default','apiVersion':'v1'}}"));
+        list.add(t("default-endpoints", "endpoints", "v1", "network", "Endpoints", true,
+                j("{'metadata':{'name':'','namespace':'default'},'subsets':[{'addresses':[{'ip':'10.0.0.1'}],'ports':[{'port':80,'protocol':'TCP'}]}]}"));
+        list.add(t("default-limitrange", "limitranges", "v1", "config", "LimitRange", true,
+                j("{'metadata':{'name':'','namespace':'default'},'spec':{'limits':[{'type':'Container','max':{'cpu':'2','memory':'2Gi'},'min':{'cpu':'100m','memory':'128Mi'},'default':{'cpu':'500m','memory':'512Mi'},'defaultRequest':{'cpu':'200m','memory':'256Mi'}}]}}"));
+        list.add(t("default-resourcequota", "resourcequotas", "v1", "config", "ResourceQuota", true,
+                j("{'metadata':{'name':'','namespace':'default'},'spec':{'hard':{'requests.cpu':'10','requests.memory':'20Gi','limits.cpu':'20','limits.memory':'40Gi','pods':'50','services':'20'}}}"));
+
+        return list;
+    }
+
+    private Template t(String name, String kind, String apiVersion, String category, String desc, boolean ns, String content) {
+        Template t = new Template();
+        t.setName(name); t.setResourceKind(kind); t.setResourceApiVersion(apiVersion);
+        t.setCategory(category); t.setDescription(desc); t.setNamespaced(ns);
+        t.setContent(content); t.setBuiltin(true);
+        return t;
+    }
+
+    private static String j(String jsonWithSingleQuotes) {
+        return jsonWithSingleQuotes.replace('\'', '"');
+    }
+}

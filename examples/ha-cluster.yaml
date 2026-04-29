@@ -1,0 +1,107 @@
+# 高可用集群配置示例
+# 3个控制平面节点 + 5个工作节点
+# api-server: 3副本 active-active 模式（通过负载均衡器访问）
+# etcd: 3副本 active-active 模式（Raft共识）
+# controller-manager + scheduler: leader-election 模式
+
+cluster:
+  name: ha-production-cluster
+  version: v1.28.5
+
+nodes:
+  # 控制平面节点
+  - name: cp-node-01
+    ip: 10.0.0.10
+    role: control-plane
+    labels:
+      node-role.kubernetes.io/control-plane: ""
+  - name: cp-node-02
+    ip: 10.0.0.11
+    role: control-plane
+    labels:
+      node-role.kubernetes.io/control-plane: ""
+  - name: cp-node-03
+    ip: 10.0.0.12
+    role: control-plane
+    labels:
+      node-role.kubernetes.io/control-plane: ""
+
+  # 工作节点 - 通用计算
+  - name: compute-node-01
+    ip: 10.0.1.10
+    role: worker
+    labels:
+      node-type: compute
+      zone: zone-a
+  - name: compute-node-02
+    ip: 10.0.1.11
+    role: worker
+    labels:
+      node-type: compute
+      zone: zone-a
+  - name: compute-node-03
+    ip: 10.0.1.12
+    role: worker
+    labels:
+      node-type: compute
+      zone: zone-b
+
+  # 工作节点 - 内存密集型
+  - name: memory-node-01
+    ip: 10.0.2.10
+    role: worker
+    labels:
+      node-type: memory
+      zone: zone-a
+    taints:
+      - key: dedicated
+        value: memory
+        effect: NoSchedule
+
+  # 工作节点 - GPU计算
+  - name: gpu-node-01
+    ip: 10.0.3.10
+    role: worker
+    labels:
+      node-type: gpu
+      accelerator: nvidia-a100
+    taints:
+      - key: nvidia.com/gpu
+        value: "true"
+        effect: NoSchedule
+
+controlPlane:
+  apiServer:
+    replicas: 3
+    port: 6443
+    haMode: active-active      # 多副本同时处理请求
+    loadBalancer:
+      ip: 10.0.0.100
+      port: 6443
+
+  controllerManager:
+    replicas: 3
+    haMode: leader-election     # 只有一个活跃实例
+
+  scheduler:
+    replicas: 3
+    haMode: leader-election
+
+  etcd:
+    replicas: 3
+    ports:
+      client: 2379
+      peer: 2380
+    haMode: active-active
+    peers:
+      - name: etcd-0
+        ip: 10.0.0.10
+      - name: etcd-1
+        ip: 10.0.0.11
+      - name: etcd-2
+        ip: 10.0.0.12
+
+network:
+  podCIDR: 10.244.0.0/16
+  serviceCIDR: 10.96.0.0/12
+  clusterDNS: 10.96.0.10

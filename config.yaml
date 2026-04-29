@@ -1,0 +1,96 @@
+clusters:
+  - cluster:
+      name: dev
+      version: v1.28.0
+    nodes:
+      - name: master-01
+        ip: 192.168.1.10
+        role: control-plane
+      - name: worker-01
+        ip: 192.168.1.20
+        role: worker
+      - name: worker-02
+        ip: 192.168.1.21
+        role: worker
+    controlPlane:
+      apiServer:
+        replicas: 1
+        port: 6443
+        haMode: active-standby
+      controllerManager:
+        replicas: 1
+        haMode: leader-election
+      scheduler:
+        replicas: 1
+        haMode: leader-election
+      etcd:
+        replicas: 1
+        ports:
+          client: 2379
+          peer: 2380
+        haMode: active-standby
+    network:
+      podCIDR: 10.244.0.0/16
+      serviceCIDR: 10.96.0.0/12
+      clusterDNS: 10.96.0.10
+    storage:
+      backend: mysql
+      mysql:
+        host: host.docker.internal
+        port: 3306
+        database: k8s_mock
+        username: root
+        password: ENC(TIU6HeyWF7Q/5OhYwv8pAg==)
+        poolSize: 10
+        tablePrefix: k8s_
+    timing:
+      heartbeatInterval: 30
+      reconcileInterval: 10
+      scheduleInterval: 5
+      monitorInterval: 30
+
+  - cluster:
+      name: prod
+      version: v1.32.0
+    nodes:
+      - name: cp-01
+        ip: 10.0.0.10
+        role: control-plane
+      - name: node-01
+        ip: 10.0.1.10
+        role: worker
+    controlPlane:
+      apiServer:
+        replicas: 1
+        port: 6443
+        haMode: active-standby
+      controllerManager:
+        replicas: 1
+        haMode: leader-election
+      scheduler:
+        replicas: 1
+        haMode: leader-election
+      etcd:
+        replicas: 1
+        ports:
+          client: 2379
+          peer: 2380
+        haMode: active-standby
+    network:
+      podCIDR: 10.244.0.0/16
+      serviceCIDR: 10.96.0.0/12
+    storage:
+      backend: mysql
+      mysql:
+        host: host.docker.internal
+        port: 3306
+        database: k8s_mock
+        username: root
+        password: ENC(TIU6HeyWF7Q/5OhYwv8pAg==)
+        poolSize: 10
+        tablePrefix: k8s_
+    timing:
+      heartbeatInterval: 30
+      reconcileInterval: 10
+      scheduleInterval: 5
+      monitorInterval: 30

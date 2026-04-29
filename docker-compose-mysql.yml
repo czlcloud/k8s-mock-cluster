@@ -1,0 +1,37 @@
+version: "3.8"
+
+services:
+  mysql:
+    image: mysql:5.7
+    platform: linux/amd64
+    container_name: k8s-mock-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: root123
+      MYSQL_DATABASE: k8s_mock
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  k8s-mock-cluster:
+    build: .
+    platform: linux/amd64
+    container_name: k8s-mock-cluster
+    ports:
+      - "6443:6443"
+    volumes:
+      - ./config-mysql.yaml:/app/config.yaml:ro
+    command: ["start", "-config", "config.yaml"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  mysql-data:

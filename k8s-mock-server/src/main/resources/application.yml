@@ -1,0 +1,62 @@
+server:
+  port: 6443
+
+spring:
+  mvc:
+    pathmatch:
+      matching-strategy: ant_path_matcher
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+
+# K8s Mock 配置 (兼容原有 config.yaml)
+k8s:
+  mock:
+    cluster:
+      name: dev
+    nodes:
+      - name: master-01
+        ip: 192.168.1.10
+        role: control-plane
+      - name: worker-01
+        ip: 192.168.1.20
+        role: worker
+      - name: worker-02
+        ip: 192.168.1.21
+        role: worker
+    control-plane:
+      api-server:
+        replicas: 1
+        port: 6443
+        ha-mode: active-standby
+      controller-manager:
+        replicas: 1
+        ha-mode: leader-election
+      scheduler:
+        replicas: 1
+        ha-mode: leader-election
+      etcd:
+        replicas: 1
+        ha-mode: active-standby
+        ports:
+          client: 2379
+          peer: 2380
+    network:
+      pod-cidr: 10.244.0.0/16
+      service-cidr: 10.96.0.0/12
+      cluster-dns: 10.96.0.10
+    storage:
+      backend: memory
+    timing:
+      heartbeat-interval: 30
+      reconcile-interval: 10
+      schedule-interval: 5
+      monitor-interval: 30
+      leader-check-interval: 5
+      leader-election-interval: 15
+    logging:
+      level: INFO
+
+logging:
+  level:
+    com.k8smock: INFO

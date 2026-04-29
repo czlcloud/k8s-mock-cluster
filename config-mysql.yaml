@@ -1,0 +1,65 @@
+cluster:
+  name: mock-cluster
+  version: v1.28.0
+
+nodes:
+  - name: master-01
+    ip: 192.168.1.10
+    role: control-plane
+  - name: worker-01
+    ip: 192.168.1.20
+    role: worker
+
+controlPlane:
+  apiServer:
+    replicas: 1
+    port: 6443
+    haMode: active-standby
+  controllerManager:
+    replicas: 1
+    haMode: leader-election
+  scheduler:
+    replicas: 1
+    haMode: leader-election
+  etcd:
+    replicas: 1
+    ports:
+      client: 2379
+      peer: 2380
+    haMode: active-standby
+
+network:
+  podCIDR: 10.244.0.0/16
+  serviceCIDR: 10.96.0.0/12
+  clusterDNS: 10.96.0.10
+
+# MySQL存储后端
+storage:
+  backend: mysql
+  mysql:
+    host: mysql
+    port: 3306
+    database: k8s_mock
+    username: root
+    password: root123
+    poolSize: 10
+    maxLifetime: 1800000
+    connectionTimeout: 30000
+    tablePrefix: k8s_
+
+timing:
+  heartbeatInterval: 30
+  reconcileInterval: 10
+  scheduleInterval: 5
+  monitorInterval: 30
+
+defaults:
+  pod:
+    imagePullPolicy: IfNotPresent
+    restartPolicy: Always
+  namespace:
+    default: default
+
+logging:
+  level: INFO
+  console: true

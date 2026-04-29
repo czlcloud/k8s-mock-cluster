@@ -1,0 +1,17 @@
+version: "3.8"
+
+services:
+  k8s-mock-cluster:
+    build: .
+    image: k8s-mock-cluster:latest
+    container_name: k8s-mock-cluster
+    ports:
+      - "6443:6443"   # API Server primary
+      - "6444:6444"   # API Server replica 2
+      - "6445:6445"   # API Server replica 3
+      - "8080:8080"   # Management endpoint
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ./examples:/app/examples:ro
+    command: ["start", "-config", "config.yaml"]
+    restart: unless-stopped
